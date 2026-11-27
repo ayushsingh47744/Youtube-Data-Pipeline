@@ -211,38 +211,6 @@ Amazon QuickSight can be integrated for dashboarding and visualization.
 - **Amazon SNS:** Pipeline success and failure notifications.
 - **AWS Step Functions:** Workflow execution tracking and failure handling.
 
----
-
-## Project Status
-
-<escape>-</escape> [x] S3 Bronze, Silver, and Gold storage architecture
-
-<escape>-</escape> [x] Data ingestion and transformation components
-
-<escape>-</escape> [x] AWS Lambda-based processing
-
-<escape>-</escape> [x] AWS Glue ETL integration
-
-<escape>-</escape> [x] Step Functions orchestration
-
-<escape>-</escape> [x] Data quality validation workflow
-
-<escape>-</escape> [ ] Complete Gold layer analytics
-
-<escape>-</escape> [ ] Athena analytical query development
-
-<escape>-</escape> [ ] QuickSight dashboard integration
-
----
-
-## Future Enhancements
-
-- Automated API ingestion scheduling.
-- Advanced data quality monitoring.
-- More analytical aggregation tables.
-- Amazon QuickSight dashboards.
-- Cost optimization and performance tuning.
-- Improved pipeline observability.
 
 ---
 
