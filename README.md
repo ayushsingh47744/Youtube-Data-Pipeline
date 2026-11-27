@@ -440,6 +440,8 @@ LIMIT 10;
 
 - **YouTube Data API v3** — live trending video data (primary)
 - **Kaggle YouTube Trending Dataset** — historical data for backfill and testing
-#   Y o u t u b e - D a t a - P i p e l i n e  
- #   Y o u t u b e - D a t a - P i p e l i n e  
+#   Y o u t u b e - D a t a - P i p e l i n e 
+ 
+ #   Y o u t u b e - D a t a - P i p e l i n e 
+ 
  
