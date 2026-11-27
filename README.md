@@ -1,445 +1,253 @@
 # YouTube Trending Data Pipeline
 
-A cloud-native ETL pipeline that ingests YouTube trending video data across 10 regions, transforms it through a medallion architecture (Bronze > Silver > Gold), enforces data quality gates, and produces analytics-ready aggregations — all orchestrated by AWS Step Functions.
+A cloud-native ETL pipeline that collects YouTube trending video data across multiple regions, processes it through a **Bronze → Silver → Gold** data architecture, validates data quality, and generates analytics-ready datasets using AWS services.
 
-![Architecture Diagram](YouTube%20Trending%20Data%20Pipeline.png)
+The pipeline automates data ingestion, transformation, validation, aggregation, and orchestration using AWS Lambda, Amazon S3, AWS Glue, Amazon Athena, and AWS Step Functions.
 
 ---
 
-## Table of Contents
-
-- [Overview](#overview)
-- [Architecture](#architecture)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Data Flow](#data-flow)
-  - [Bronze Layer (Raw Data)](#bronze-layer-raw-data)
-  - [Silver Layer (Cleansed Data)](#silver-layer-cleansed-data)
-  - [Data Quality Gate](#data-quality-gate)
-  - [Gold Layer (Business Aggregations)](#gold-layer-business-aggregations)
-- [Gold Layer Output Tables](#gold-layer-output-tables)
-- [Prerequisites](#prerequisites)
-- [AWS Infrastructure Setup](#aws-infrastructure-setup)
-- [Configuration](#configuration)
-- [Deployment](#deployment)
-- [Running the Pipeline](#running-the-pipeline)
-- [Monitoring and Alerting](#monitoring-and-alerting)
-- [Supported Regions](#supported-regions)
-- [Data Sources](#data-sources)
+## Architecture
+![YouTube Trending Data Pipeline Architecture](YouTube%20Trending%20Data%20Pipeline.png)
 
 ---
 
 ## Overview
 
-This pipeline automates the end-to-end process of collecting, cleaning, and analyzing YouTube trending video data. It replaces manual Kaggle dataset downloads with live YouTube Data API v3 integration and produces three sets of business analytics tables:
+This project builds an automated data pipeline for collecting, processing, cleaning, validating, and analyzing YouTube trending video data across multiple regions.
 
-- **Trending Analytics** — daily trending metrics per region (total videos, views, engagement rates)
-- **Channel Analytics** — channel-level performance and ranking across regions
-- **Category Analytics** — category-level breakdowns with view share percentages
+The pipeline follows the **Medallion Architecture**:
 
-The pipeline supports **10 regions** and runs on a configurable schedule via AWS EventBridge.
+- **Bronze Layer:** Stores raw data collected from YouTube API and dataset sources.
+- **Silver Layer:** Contains cleaned, transformed, and standardized data in Parquet format.
+- **Data Quality Gate:** Validates processed data before allowing the pipeline to continue.
+- **Gold Layer:** Stores aggregated datasets designed for analytical queries.
 
----
-
-## Architecture
-
-The pipeline follows the **Medallion Architecture** pattern with three data layers:
-
-```
-Data Sources          Bronze              Silver            Quality Gate          Gold              Analytics
-┌──────────┐     ┌──────────────┐    ┌──────────────┐    ┌────────────┐    ┌──────────────┐    ┌──────────┐
-│ YouTube  │     │              │    │              │    │            │    │  trending_   │    │          │
-│ API v3   │────>│  Raw JSON    │───>│  Cleansed    │───>│  DQ Lambda │───>│  analytics   │───>│  Athena  │
-│          │     │  (S3)        │    │  Parquet     │    │  Validates │    │              │    │          │
-├──────────┤     │              │    │  (S3)        │    │  row count │    │  channel_    │    ├──────────┤
-│ Kaggle   │     │  Raw CSV     │    │              │    │  nulls     │    │  analytics   │    │  Quick-  │
-│ Dataset  │────>│  (S3)        │    │  Reference   │    │  schema    │    │              │    │  Sight   │
-│          │     │              │    │  Parquet     │    │  freshness │    │  category_   │    │          │
-└──────────┘     └──────────────┘    └──────────────┘    └────────────┘    │  analytics   │    └──────────┘
-                                                              │           └──────────────┘
-                                                         fail │
-                                                              ▼
-                                                        ┌────────────┐
-                                                        │  SNS Alert │
-                                                        └────────────┘
-```
-
-**Orchestration** is handled by AWS Step Functions, which coordinates the full pipeline with retry logic, parallel execution, and failure notifications.
+AWS Step Functions orchestrates the pipeline, while Amazon SNS and CloudWatch provide notifications and monitoring.
 
 ---
 
-## Tech Stack
+## Data Pipeline Flow
 
-| Component           | Technology                          |
-|---------------------|-------------------------------------|
-| **Compute**         | AWS Lambda, AWS Glue (PySpark)      |
-| **Storage**         | Amazon S3 (Parquet, Snappy)         |
-| **Orchestration**   | AWS Step Functions                  |
-| **Scheduling**      | Amazon EventBridge                  |
-| **Metadata**        | AWS Glue Data Catalog               |
-| **Query Engine**    | Amazon Athena                       |
-| **Alerting**        | Amazon SNS                          |
-| **Monitoring**      | Amazon CloudWatch                   |
-| **Security**        | AWS IAM                             |
-| **Languages**       | Python 3, PySpark, SQL              |
-| **Libraries**       | Pandas, AWS Wrangler, Boto3         |
-| **Data Format**     | Parquet (Snappy compression)        |
+1. Data is collected from the YouTube Data API and dataset sources.
+2. Raw data is stored in the Bronze layer of Amazon S3.
+3. AWS Lambda and AWS Glue process and transform the raw data.
+4. Cleaned data is converted into Parquet format and stored in the Silver layer.
+5. AWS Glue Data Catalog and Crawlers register processed datasets.
+6. Lambda performs data quality validation.
+7. AWS Glue performs business-level aggregations.
+8. Aggregated datasets are stored in the Gold layer.
+9. Amazon Athena is used to query analytical datasets.
+
+AWS Step Functions manages the execution flow, retries, parallel processing, and failure handling.
+
+---
+
+## Data Architecture
+
+### 1. Bronze Layer — Raw Data
+
+The Bronze layer stores the original data collected from different sources.
+
+**Storage:** Amazon S3
+
+**Data Sources:**
+- YouTube Data API
+- Kaggle YouTube Trending Dataset
+
+**Responsibilities:**
+- Store raw CSV and JSON data.
+- Organize data by region.
+- Preserve source data for downstream processing.
+- Support reprocessing when required.
+
+---
+
+### 2. Silver Layer — Cleansed Data
+
+The Silver layer contains cleaned and transformed datasets.
+
+**Services:**
+- AWS Lambda
+- AWS Glue
+- Amazon S3
+- AWS Glue Data Catalog
+
+**Transformations:**
+- Handle missing and null values.
+- Remove duplicate records.
+- Standardize data types.
+- Convert datasets into Parquet format.
+- Prepare data for analytics.
+
+---
+
+### 3. Data Quality Gate
+
+A dedicated Lambda function validates Silver layer datasets before the Gold layer processing begins.
+
+**Validation Checks:**
+- Row count validation.
+- Null percentage validation.
+- Schema validation.
+- Numeric value range validation.
+- Data freshness validation.
+
+If validation fails, the pipeline can trigger failure notifications through Amazon SNS and prevent downstream processing.
+
+---
+
+### 4. Gold Layer — Business Aggregations
+
+The Gold layer contains aggregated datasets prepared for analytics and reporting.
+
+**Processing:** AWS Glue
+
+**Storage:** Amazon S3
+
+Planned analytical datasets:
+
+- `trending_analytics` — trending video metrics and regional statistics.
+- `channel_analytics` — channel-level performance and rankings.
+- `category_analytics` — category-level metrics and view-share analysis.
+
+Aggregated data is stored in Parquet format and registered in the AWS Glue Data Catalog.
+
+---
+
+## Orchestration
+
+AWS Step Functions orchestrates the complete pipeline workflow.
+
+The workflow includes:
+
+- Data ingestion.
+- Execution wait and synchronization.
+- Parallel Silver layer processing.
+- Data quality validation.
+- Gold layer aggregation.
+- Success and failure notifications.
+
+The workflow uses error handling, retries, branching, and execution monitoring to manage pipeline operations.
+
+---
+
+## AWS Services & Technologies
+
+| Service | Purpose |
+|---|---|
+| Amazon S3 | Data storage across Bronze, Silver, and Gold layers |
+| AWS Lambda | Data ingestion, transformation, and validation |
+| AWS Glue | ETL processing and aggregation |
+| AWS Glue Data Catalog | Dataset metadata and schema management |
+| AWS Glue Crawlers | Schema discovery and table registration |
+| Amazon Athena | SQL analytics on S3 datasets |
+| AWS Step Functions | Pipeline orchestration |
+| Amazon SNS | Success and failure notifications |
+| Amazon CloudWatch | Logs and monitoring |
+| AWS IAM | Access control and permissions |
+| Python | Data processing and automation |
+| PySpark | Distributed ETL processing |
+| Parquet | Optimized analytical storage |
 
 ---
 
 ## Project Structure
 
-```
-youtube-data-pipeline-2026/
+```text
+yt-data-pipeline/
 │
-├── lambdas/
-│   ├── youtube_api_integstion/        # Ingestion Lambda
-│   │   └── lambda_function.py         # Fetches trending videos & categories from YouTube API
-│   └── json_to_parquet/               # Reference data transformation Lambda
-│       └── lambda_function.py         # Converts JSON category mappings to Parquet
-│
-├── glue_jobs/
-│   ├── bronze_to_silver_statistics.py # PySpark job: raw data → cleansed statistics
-│   └── silver_to_gold_analytics.py    # PySpark job: cleansed data → business aggregations
+├── data/
 │
 ├── data_quality/
-│   └── dq_lambda.py                   # Data quality validation Lambda
+│   └── dq_lambda.py
 │
-├── step_functions/
-│   └── pipeline_orchestation.json     # Step Functions state machine definition
+├── glue_jobs/
+│
+├── iam_permission/
+│
+├── lambdas/
 │
 ├── scripts/
-│   ├── aws_copy.sh                    # Upload historical data to Bronze S3 bucket
-│   └── information.md                 # AWS resource names & configuration reference
+│   └── aws_copy.sh
 │
-├── data/                              # Reference & historical data
-│   ├── {region}videos.csv             # Kaggle trending video datasets (10 regions)
-│   └── {region}_category_id.json      # YouTube category ID mappings (10 regions)
+├── step_functions/
 │
-└── YouTube Trending Data Pipeline.png # Architecture diagram
+├── README.md
+│
+└── YouTube Trending Data Pipeline.png
 ```
 
 ---
 
-## Data Flow
+## Data Storage Format
 
-### Bronze Layer (Raw Data)
-
-The ingestion Lambda (`youtube_api_integstion`) fetches data from the YouTube Data API v3:
-
-- **Trending videos** — top 50 trending videos per region
-- **Category mappings** — video category ID-to-name reference data
-
-Data is stored as raw JSON in S3, partitioned by region, date, and hour:
-
-```
-s3://bronze-bucket/youtube/raw_statistics/region=US/date=2026-04-01/hour=12/
-s3://bronze-bucket/youtube/raw_statistics_reference_data/region=US/
-```
-
-Historical Kaggle CSV data can also be uploaded to the Bronze layer via the `aws_copy.sh` script.
-
-### Silver Layer (Cleansed Data)
-
-Two parallel transformations run on Bronze data:
-
-**1. Statistics (Glue Job: `bronze_to_silver_statistics`)**
-- Schema enforcement across both API JSON and Kaggle CSV formats
-- Type casting (views, likes, dislikes → Long; dates parsed)
-- Null handling and region standardization
-- Deduplication (latest record per video/region/date)
-- Derived metrics: `like_ratio`, `engagement_rate`
-- Output: Parquet with Snappy compression, partitioned by region
-
-**2. Reference Data (Lambda: `json_to_parquet`)**
-- Normalizes JSON category mappings to tabular format
-- Deduplicates category entries
-- Output: Parquet, partitioned by region
-
-### Data Quality Gate
-
-Before data moves to Gold, the DQ Lambda (`dq_lambda`) validates Silver data:
-
-| Check              | Threshold                  |
-|--------------------|----------------------------|
-| Row count          | >= 10 rows                 |
-| Null percentage    | <= 5% on critical columns  |
-| Schema validation  | Required columns present   |
-| Value ranges       | Views sanity check         |
-| Data freshness     | < 48 hours since last data |
-
-If any check fails, the pipeline halts and sends an **SNS alert** with failure details. Gold aggregation does not execute.
-
-### Gold Layer (Business Aggregations)
-
-The Glue job (`silver_to_gold_analytics`) produces three analytics tables from cleansed Silver data:
+| Layer | Format | Purpose |
+|---|---|---|
+| Bronze | CSV / JSON | Raw source data |
+| Silver | Parquet | Cleaned and standardized data |
+| Gold | Parquet | Aggregated analytics data |
 
 ---
 
-## Gold Layer Output Tables
+## Analytics
 
-### `trending_analytics`
+Amazon Athena can be used to execute SQL queries against the datasets stored in Amazon S3.
 
-Daily trending metrics aggregated per region.
+The Gold layer is designed to support analysis such as:
 
-| Column                | Description                          |
-|-----------------------|--------------------------------------|
-| `region`              | Country code (US, GB, IN, etc.)      |
-| `trending_date_parsed`| Date of trending snapshot            |
-| `total_videos`        | Number of trending videos            |
-| `total_views`         | Sum of all views                     |
-| `total_likes`         | Sum of all likes                     |
-| `avg_views_per_video` | Average views per trending video     |
-| `avg_like_ratio`      | Average like-to-view ratio           |
-| `avg_engagement_rate` | Average engagement rate              |
-| `unique_channels`     | Count of distinct channels           |
-| `unique_categories`   | Count of distinct categories         |
+- Regional trending video statistics.
+- Channel performance comparisons.
+- Category-level trends.
+- Video view distribution.
+- Trending content analysis across countries.
 
-### `channel_analytics`
-
-Channel-level performance and ranking.
-
-| Column               | Description                           |
-|----------------------|---------------------------------------|
-| `channel_title`      | YouTube channel name                  |
-| `region`             | Country code                          |
-| `total_videos`       | Videos that trended                   |
-| `total_views`        | Total views across trending videos    |
-| `avg_engagement_rate`| Average engagement rate               |
-| `times_trending`     | Number of times appeared in trending  |
-| `rank_in_region`     | Performance rank within the region    |
-| `categories`         | Categories the channel appears in     |
-
-### `category_analytics`
-
-Category-level breakdowns with view share.
-
-| Column               | Description                           |
-|----------------------|---------------------------------------|
-| `category`           | Video category name                   |
-| `region`             | Country code                          |
-| `trending_date_parsed`| Date of trending snapshot            |
-| `video_count`        | Number of videos in category          |
-| `total_views`        | Total views for the category          |
-| `avg_engagement_rate`| Average engagement rate               |
-| `view_share_pct`     | Percentage of total views             |
-
-All Gold tables are stored as Parquet (Snappy compressed), partitioned by `region`, and registered in the Glue Data Catalog for Athena queries.
+Amazon QuickSight can be integrated for dashboarding and visualization.
 
 ---
 
-## Prerequisites
+## Monitoring & Alerts
 
-- **AWS Account** with permissions to create Lambda, Glue, S3, Step Functions, SNS, IAM, Athena, EventBridge, and CloudWatch resources
-- **YouTube Data API v3 key** — obtain from the [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
-- **AWS CLI** configured with appropriate credentials
-- **Python 3.9+**
-
----
-
-## AWS Infrastructure Setup
-
-Create the following S3 buckets:
-
-```bash
-aws s3 mb s3://yt-data-pipeline-bronze-<region>-<env>
-aws s3 mb s3://yt-data-pipeline-silver-<region>-<env>
-aws s3 mb s3://yt-data-pipeline-gold-<region>-<env>
-aws s3 mb s3://yt-data-pipeline-script-<region>-<env>
-```
-
-Create Glue databases:
-
-```bash
-aws glue create-database --database-input '{"Name": "yt_pipeline_bronze_<env>"}'
-aws glue create-database --database-input '{"Name": "yt_pipeline_silver_<env>"}'
-aws glue create-database --database-input '{"Name": "yt_pipeline_gold_<env>"}'
-```
-
-Create an SNS topic for alerts:
-
-```bash
-aws sns create-topic --name yt-data-pipeline-alerts-<env>
-aws sns subscribe --topic-arn <topic-arn> --protocol email --notification-endpoint <your-email>
-```
+- **Amazon CloudWatch:** Lambda logs, execution monitoring, and debugging.
+- **Amazon SNS:** Pipeline success and failure notifications.
+- **AWS Step Functions:** Workflow execution tracking and failure handling.
 
 ---
 
-## Configuration
+## Project Status
 
-### Environment Variables
+<escape>-</escape> [x] S3 Bronze, Silver, and Gold storage architecture
 
-#### Ingestion Lambda
+<escape>-</escape> [x] Data ingestion and transformation components
 
-| Variable            | Description                        | Example                                     |
-|---------------------|------------------------------------|----------------------------------------------|
-| `YOUTUBE_API_KEY`   | YouTube Data API v3 key            | `AIzaSy...`                                  |
-| `S3_BUCKET_BRONZE`  | Bronze S3 bucket name              | `yt-data-pipeline-bronze-ap-south-1-dev`     |
-| `YOUTUBE_REGIONS`   | Comma-separated region codes       | `US,GB,CA,DE,FR,IN,JP,KR,MX,RU`             |
+<escape>-</escape> [x] AWS Lambda-based processing
 
-#### Data Quality Lambda
+<escape>-</escape> [x] AWS Glue ETL integration
 
-| Variable                | Description                    | Default |
-|-------------------------|--------------------------------|---------|
-| `S3_BUCKET_SILVER`      | Silver S3 bucket name          | —       |
-| `GLUE_DB_SILVER`        | Silver Glue database name      | `yt_pipeline_silver_dev` |
-| `SNS_ALERT_TOPIC_ARN`   | SNS topic ARN for alerts       | —       |
-| `DQ_MIN_ROW_COUNT`      | Minimum row count threshold    | `10`    |
-| `DQ_MAX_NULL_PERCENT`   | Maximum null percentage allowed| `5.0`   |
+<escape>-</escape> [x] Step Functions orchestration
 
-#### Glue Jobs
+<escape>-</escape> [x] Data quality validation workflow
 
-Glue job parameters are passed via the Step Functions state machine or directly via `--arguments`:
+<escape>-</escape> [ ] Complete Gold layer analytics
 
-| Parameter            | Description                     |
-|----------------------|---------------------------------|
-| `--bronze_database`  | Bronze Glue database name       |
-| `--bronze_table`     | Bronze table name               |
-| `--silver_database`  | Silver Glue database name       |
-| `--silver_bucket`    | Silver S3 bucket name           |
-| `--gold_database`    | Gold Glue database name         |
-| `--gold_bucket`      | Gold S3 bucket name             |
+<escape>-</escape> [ ] Athena analytical query development
+
+<escape>-</escape> [ ] QuickSight dashboard integration
 
 ---
 
-## Deployment
+## Future Enhancements
 
-### 1. Upload Glue job scripts to S3
-
-```bash
-aws s3 cp glue_jobs/bronze_to_silver_statistics.py s3://yt-data-pipeline-script-<region>-<env>/glue_jobs/
-aws s3 cp glue_jobs/silver_to_gold_analytics.py s3://yt-data-pipeline-script-<region>-<env>/glue_jobs/
-```
-
-### 2. Deploy Lambda functions
-
-Package and deploy each Lambda:
-
-```bash
-# Ingestion Lambda
-cd lambdas/youtube_api_integstion
-zip -r function.zip lambda_function.py
-aws lambda create-function \
-  --function-name yt-data-pipeline-youtube-ingestion-<env> \
-  --runtime python3.9 \
-  --handler lambda_function.lambda_handler \
-  --zip-file fileb://function.zip \
-  --role <lambda-execution-role-arn> \
-  --timeout 300 \
-  --memory-size 256
-
-# Repeat for json_to_parquet and data_quality Lambdas
-```
-
-### 3. Create Glue jobs
-
-```bash
-aws glue create-job \
-  --name yt-data-pipeline-bronze-to-silver-<env> \
-  --role <glue-role-arn> \
-  --command '{"Name":"glueetl","ScriptLocation":"s3://yt-data-pipeline-script-<region>-<env>/glue_jobs/bronze_to_silver_statistics.py"}' \
-  --glue-version "4.0" \
-  --number-of-workers 2 \
-  --worker-type G.1X
-```
-
-### 4. Deploy Step Functions state machine
-
-```bash
-aws stepfunctions create-state-machine \
-  --name yt-data-pipeline \
-  --definition file://step_functions/pipeline_orchestation.json \
-  --role-arn <step-functions-role-arn>
-```
-
-### 5. (Optional) Upload historical Kaggle data
-
-```bash
-cd data
-bash ../scripts/aws_copy.sh
-```
+- Automated API ingestion scheduling.
+- Advanced data quality monitoring.
+- More analytical aggregation tables.
+- Amazon QuickSight dashboards.
+- Cost optimization and performance tuning.
+- Improved pipeline observability.
 
 ---
 
-## Running the Pipeline
+## Author
 
-### Automated (Recommended)
+**Ayush Singh**
 
-Set up an EventBridge rule to trigger the Step Functions state machine on a schedule:
-
-```bash
-aws events put-rule \
-  --name yt-pipeline-schedule \
-  --schedule-expression "rate(6 hours)"
-
-aws events put-targets \
-  --rule yt-pipeline-schedule \
-  --targets '[{"Id":"1","Arn":"<state-machine-arn>","RoleArn":"<eventbridge-role-arn>"}]'
-```
-
-### Manual
-
-```bash
-aws stepfunctions start-execution \
-  --state-machine-arn <state-machine-arn>
-```
-
-### Pipeline Execution Order
-
-```
-1. Ingestion          → Fetch data from YouTube API → Bronze S3
-2. Wait               → Brief pause for data consistency
-3. Silver transforms  → Run in parallel:
-   ├── Glue Job: bronze_to_silver_statistics
-   └── Lambda: json_to_parquet (reference data)
-4. Data Quality       → Validate Silver data (blocks on failure)
-5. Gold aggregation   → Glue Job: silver_to_gold_analytics
-6. Notification       → SNS success/failure alert
-```
-
-Each step includes retry logic (3 attempts with exponential backoff). Failures at any stage trigger SNS notifications with error details.
-
----
-
-## Monitoring and Alerting
-
-- **Step Functions Console** — visual execution history and step-level status
-- **CloudWatch Logs** — detailed logs from Lambda functions and Glue jobs
-- **SNS Notifications** — email/SMS alerts on pipeline success or failure
-- **Athena** — query Gold tables directly for data validation
-
-```sql
--- Example: Top trending channels in the US
-SELECT channel_title, total_views, times_trending
-FROM yt_pipeline_gold_dev.channel_analytics
-WHERE region = 'US'
-ORDER BY total_views DESC
-LIMIT 10;
-```
-
----
-
-## Supported Regions
-
-| Code | Country        |
-|------|----------------|
-| US   | United States  |
-| GB   | United Kingdom |
-| CA   | Canada         |
-| DE   | Germany        |
-| FR   | France         |
-| IN   | India          |
-| JP   | Japan          |
-| KR   | South Korea    |
-| MX   | Mexico         |
-| RU   | Russia         |
-
----
-
-## Data Sources
-
-- **YouTube Data API v3** — live trending video data (primary)
-- **Kaggle YouTube Trending Dataset** — historical data for backfill and testing
-#   Y o u t u b e - D a t a - P i p e l i n e  
- #   Y o u t u b e - D a t a - P i p e l i n e  
- 
+GitHub: [ayushsingh47744](https://github.com/ayushsingh47744)
