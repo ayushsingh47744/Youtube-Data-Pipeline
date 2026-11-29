@@ -1,0 +1,59 @@
+{
+	"Version": "2012-10-17",
+	"Statement": [
+		{
+			"Sid": "S3Access",
+			"Effect": "Allow",
+			"Action": [
+				"s3:GetObject",
+				"s3:PutObject",
+				"s3:DeleteObject",
+				"s3:ListBucket"
+			],
+			"Resource": [
+				"arn:aws:s3:::yt-data-pipeline-brozne47744",
+				"arn:aws:s3:::yt-data-pipeline-brozne47744/*",
+				"arn:aws:s3:::yt-data-pipeline-silver47744",
+				"arn:aws:s3:::yt-data-pipeline-silver47744/*",
+				"arn:aws:s3:::yt-data-pipeline-gold47744",
+				"arn:aws:s3:::yt-data-pipeline-gold47744/*"
+			]
+		},
+		{
+			"Sid": "GlueAccess",
+			"Effect": "Allow",
+			"Action": [
+				"glue:GetDatabase",
+				"glue:CreateDatabase",
+				"glue:GetTable",
+				"glue:CreateTable",
+				"glue:UpdateTable",
+				"glue:GetPartition",
+				"glue:GetPartitions",
+				"glue:CreatePartition",
+				"glue:BatchCreatePartition",
+				"glue:UpdatePartition",
+				"glue:BatchUpdatePartition",
+				"glue:BatchDeletePartition"
+			],
+			"Resource": "*"
+		},
+		{
+			"Sid": "SNSAccess",
+			"Effect": "Allow",
+			"Action": "sns:Publish",
+			"Resource": "arn:aws:sns:ap-southeast-2:154458646344:yt-data-pipeline-alerts-dev"
+		},
+		{
+			"Sid": "AthenaAccess",
+			"Effect": "Allow",
+			"Action": [
+				"athena:GetWorkGroup",
+				"athena:StartQueryExecution",
+				"athena:GetQueryExecution",
+				"athena:GetQueryResults"
+			],
+			"Resource": "*"
+		}
+	]
+}
