@@ -40,3 +40,21 @@ Steps Completed / Covered So Far
 7. Amazon Athena: Planned to use Athena to execute SQL queries on Parquet data stored in the Silver bucket and analyze YouTube trending statistics.
 
 Current focus: Setting up AWS Glue for CSV-to-Parquet transformation.
+
+Steps Completed / Covered So Far
+Data Collection: Downloaded the Kaggle YouTube Trending Dataset (CSV and JSON for 10 countries). Why: it gives historical data to build and test the pipeline before relying on the live API.
+Bronze Layer (S3): Created yt-data-pipeline-brozne47744 and organized raw files into country-wise folders. Why: raw data is stored untouched so you can always reprocess it if the cleaning logic changes.
+IAM Roles & Permissions: Created yt-data-pipeline-role with access to S3, Lambda, Glue, SNS and Athena. Why: each service needs explicit permission to talk to the others, and a role avoids hardcoding credentials.
+Data Ingestion (Lambda): A Lambda calls the YouTube Data API and writes the results to Bronze. Why: it replaces manual Kaggle downloads with fresh data on a schedule.
+Silver Layer (S3): Created yt-data-pipeline-silver47744 for cleaned data in Parquet. Why: Parquet is columnar and compressed, so queries are faster and cheaper.
+JSON Transformation (Lambda): Converts the category JSON mappings to Parquet in Silver. Why: the files are small, so Lambda is cheaper and quicker here than Spark.
+CSV Transformation (Glue + PySpark): Cleans the large CSV files (types, nulls, duplicates) and writes Parquet. Why: Spark scales to big datasets, which Lambda cannot handle well.
+Glue Data Catalog: Glue Crawlers and a Glue Database to register schemas. Why: Athena needs the catalog to know the table structure.
+Data Quality Checks: Validates Silver data (row count, nulls, schema, freshness) before Gold. Why: it stops bad data from reaching dashboards.
+Gold Layer (S3): Created yt-data-pipeline-gold47744 for aggregated analytics tables. Why: business users get ready-to-query data instead of raw records.
+Step Functions: A state machine runs Ingestion → Wait → parallel Silver transforms → Data Quality → Gold → Notification. Why: it handles ordering, retries and parallel steps in one place, with a visual run history.
+SNS: Success and failure notification paths. Why: you find out about a failure immediately instead of discovering it later.
+Remaining / To Cover
+Gold aggregation (Glue): Build trending_analytics, channel_analytics and category_analytics.
+Athena + QuickSight: Query the Gold tables with SQL and build dashboards.
+EventBridge + CloudWatch: Schedule the pipeline automatically and monitor logs.
