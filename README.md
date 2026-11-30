@@ -7,6 +7,7 @@ The pipeline automates data ingestion, transformation, validation, aggregation, 
 ---
 
 ## Architecture
+
 ![YouTube Trending Data Pipeline Architecture](YouTube%20Trending%20Data%20Pipeline.png)
 
 ---
