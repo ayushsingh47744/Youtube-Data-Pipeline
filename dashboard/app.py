@@ -25,8 +25,18 @@ def fmt(n):
 
 from pathlib import Path
 html("<style>"+Path(__file__).with_name("theme.css").read_text(encoding="utf-8")+"</style>")
-html(f"""<div class="banner"><div class="brand"><span class="logo"><i></i><i></i><i></i></span>TubeInsights</div>
-<div class="tag">{'Demo · Synthetic data' if demo else 'AWS &nbsp; / &nbsp; Sydney'}</div></div>""")
+html("""
+<div class="banner">
+    <div class="brand">
+        <span class="logo">
+            <i></i>
+            <i></i>
+            <i></i>
+        </span>
+        TubeInsights
+    </div>
+</div>
+""")
 pages=["Channel duel","Market trends","Categories","Data health","AI Assistant","Pipeline"]
 page=st.segmented_control("Explore",pages,default=pages[0],label_visibility="collapsed") or pages[0]
 names={"IN":"India","US":"United States","CA":"Canada","GB":"United Kingdom","FR":"France","MX":"Mexico","KR":"South Korea","JP":"Japan","DE":"Germany","RU":"Russia"}
