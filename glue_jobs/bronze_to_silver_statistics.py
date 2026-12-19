@@ -1,251 +1,462 @@
-"""
-Glue Job: Bronze → Silver (Statistics Data)
-────────────────────────────────────────────
-Reads raw CSV/JSON statistics from the Bronze layer,
-applies schema enforcement, data cleansing, deduplication,
-and writes clean Parquet to the Silver layer.
-
-Improvements over original pyspark_code.py:
-  - Data quality checks with row-level flagging
-  - Deduplication (same video appearing in multiple ingestions)
-  - Date parsing and standardization
-  - Handles both Kaggle CSV format and live API JSON format
-  - Partitioned by region AND date for better query performance
-  - Bookmarking for incremental processing
-  - Proper logging
-
-Job Parameters:
-    --JOB_NAME                   — Glue job name (auto-set)
-    --bronze_database            — Bronze Glue catalog database
-    --bronze_table               — Bronze statistics table
-    --silver_bucket              — Silver S3 bucket
-    --silver_database            — Silver Glue catalog database
-    --silver_table               — Silver statistics table
-    --silver_path                — Silver S3 path prefix
-"""
 
 import sys
-from datetime import datetime
+import re
+import boto3
 
-from awsglue.transforms import *
 from awsglue.utils import getResolvedOptions
-from pyspark.context import SparkContext
 from awsglue.context import GlueContext
 from awsglue.job import Job
-from awsglue.dynamicframe import DynamicFrame
-
+from pyspark.context import SparkContext
 from pyspark.sql import functions as F
-from pyspark.sql.types import (
-    StructType, StructField, StringType, LongType, BooleanType, TimestampType
+from pyspark.sql.window import Window
+
+# 1. Initialize Glue Job
+
+args = getResolvedOptions(
+    sys.argv,
+    [
+        "JOB_NAME",
+        "bronze_database",
+        "bronze_table",
+        "silver_bucket",
+        "silver_database",
+        "silver_table"
+    ]
 )
 
-# ── Job Setup ────────────────────────────────────────────────────────────────
-args = getResolvedOptions(sys.argv, [
-    "JOB_NAME",
-    "bronze_database",
-    "bronze_table",
-    "silver_bucket",
-    "silver_database",
-    "silver_table",
-])
-
-sc = SparkContext()
+sc = SparkContext.getOrCreate()
 glueContext = GlueContext(sc)
 spark = glueContext.spark_session
+
+spark.conf.set("spark.sql.session.timeZone", "UTC")
+spark.conf.set("spark.sql.ansi.enabled", "false")
+
 job = Job(glueContext)
 job.init(args["JOB_NAME"], args)
+
 logger = glueContext.get_logger()
+s3 = boto3.client("s3")
 
-# ── Config ───────────────────────────────────────────────────────────────────
-BRONZE_DB = args["bronze_database"]
-BRONZE_TABLE = args["bronze_table"]
-SILVER_BUCKET = args["silver_bucket"]
-SILVER_DB = args["silver_database"]
-SILVER_TABLE = args["silver_table"]
-SILVER_PATH = f"s3://{SILVER_BUCKET}/youtube/statistics/"
+# 2. Configuration
 
-logger.info(f"Bronze: {BRONZE_DB}.{BRONZE_TABLE}")
-logger.info(f"Silver: {SILVER_DB}.{SILVER_TABLE} → {SILVER_PATH}")
+BRONZE_BUCKET = "yt-data-pipeline-brozne47744"
+BRONZE_PREFIX = "youtube/raw_statistics/"
 
-
-# ── Step 1: Read from Bronze ────────────────────────────────────────────────
-logger.info("Reading from Bronze catalog...")
-
-# Predicate pushdown — include both upper and lowercase to handle either partition format
-predicate = "region in ('ca','gb','us', 'in')"
-
-datasource = glueContext.create_dynamic_frame.from_catalog(
-    database=BRONZE_DB,
-    table_name=BRONZE_TABLE,
-    transformation_ctx="datasource",
-    push_down_predicate=predicate,
+SILVER_PATH = (
+    f"s3://{args['silver_bucket']}/"
+    "youtube/statistics_validation/"
 )
 
-df = datasource.toDF()
-initial_count = df.count()
-logger.info(f"Bronze records read: {initial_count}")
+REGIONS = [
+    "ca", "de", "fr", "gb", "in",
+    "jp", "kr", "mx", "ru", "us"
+]
 
-if initial_count == 0:
-    logger.info("No new records to process. Committing empty job.")
-else:
-    # ── Step 2: Schema Enforcement ──────────────────────────────────────────
-    logger.info("Enforcing schema and casting types...")
+FIELDS = [
+    "video_id",
+    "trending_date",
+    "title",
+    "channel_title",
+    "category_id",
+    "publish_time",
+    "tags",
+    "views",
+    "likes",
+    "dislikes",
+    "comment_count",
+    "thumbnail_link",
+    "comments_disabled",
+    "ratings_disabled",
+    "video_error_or_removed",
+    "description"
+]
 
-    # Handle both Kaggle CSV format and YouTube API JSON format
-    columns = set(df.columns)
+frames = []
+json_paths = []
 
-    if "snippet.title" in columns or "snippet__title" in columns:
-        # YouTube API format — flatten nested structure
-        logger.info("Detected YouTube API format — flattening...")
-        df = df.select(
-            F.col("id").alias("video_id"),
-            F.lit(datetime.utcnow().strftime("%y.%d.%m")).alias("trending_date"),
-            F.col("`snippet.title`").alias("title") if "snippet.title" in columns
-                else F.col("snippet__title").alias("title"),
-            F.col("`snippet.channelTitle`").alias("channel_title") if "snippet.channelTitle" in columns
-                else F.col("snippet__channelTitle").alias("channel_title"),
-            F.col("`snippet.categoryId`").cast(LongType()).alias("category_id") if "snippet.categoryId" in columns
-                else F.col("snippet__categoryId").cast(LongType()).alias("category_id"),
-            F.col("`snippet.publishedAt`").alias("publish_time") if "snippet.publishedAt" in columns
-                else F.col("snippet__publishedAt").alias("publish_time"),
-            F.col("`snippet.tags`").alias("tags") if "snippet.tags" in columns
-                else F.lit(None).cast(StringType()).alias("tags"),
-            F.col("`statistics.viewCount`").cast(LongType()).alias("views") if "statistics.viewCount" in columns
-                else F.col("statistics__viewCount").cast(LongType()).alias("views"),
-            F.col("`statistics.likeCount`").cast(LongType()).alias("likes") if "statistics.likeCount" in columns
-                else F.col("statistics__likeCount").cast(LongType()).alias("likes"),
-            F.col("`statistics.dislikeCount`").cast(LongType()).alias("dislikes") if "statistics.dislikeCount" in columns
-                else F.lit(0).cast(LongType()).alias("dislikes"),
-            F.col("`statistics.commentCount`").cast(LongType()).alias("comment_count") if "statistics.commentCount" in columns
-                else F.col("statistics__commentCount").cast(LongType()).alias("comment_count"),
-            F.col("`snippet.thumbnails.default.url`").alias("thumbnail_link") if "snippet.thumbnails.default.url" in columns
-                else F.lit(None).cast(StringType()).alias("thumbnail_link"),
-            F.lit(False).alias("comments_disabled"),
-            F.lit(False).alias("ratings_disabled"),
-            F.lit(False).alias("video_error_or_removed"),
-            F.col("`snippet.description`").alias("description") if "snippet.description" in columns
-                else F.col("snippet__description").alias("description"),
-            F.col("region"),
-        )
-    else:
-        # Kaggle CSV format — just cast types
-        logger.info("Detected Kaggle CSV format — casting types...")
-        df = df.select(
-            F.col("video_id").cast(StringType()),
-            F.col("trending_date").cast(StringType()),
-            F.col("title").cast(StringType()),
-            F.col("channel_title").cast(StringType()),
-            F.col("category_id").cast(LongType()),
-            F.col("publish_time").cast(StringType()),
-            F.col("tags").cast(StringType()),
-            F.col("views").cast(LongType()),
-            F.col("likes").cast(LongType()),
-            F.col("dislikes").cast(LongType()),
-            F.col("comment_count").cast(LongType()),
-            F.col("thumbnail_link").cast(StringType()),
-            F.col("comments_disabled").cast(BooleanType()),
-            F.col("ratings_disabled").cast(BooleanType()),
-            F.col("video_error_or_removed").cast(BooleanType()),
-            F.col("description").cast(StringType()),
-            F.col("region").cast(StringType()),
+# 3. Discover CSV and JSON Files
+
+paginator = s3.get_paginator("list_objects_v2")
+
+for page in paginator.paginate(
+    Bucket=BRONZE_BUCKET,
+    Prefix=BRONZE_PREFIX
+):
+    for obj in page.get("Contents", []):
+
+        key = obj["Key"]
+
+        match = re.search(
+            r"/region=([^/]+)/", key
         )
 
+        if not match:
+            continue
 
-    # ── Step 3: Data Cleansing ──────────────────────────────────────────────
-    logger.info("Cleansing data...")
+        region = match.group(1).lower()
 
-    # Remove records where video_id is null (corrupt rows)
-    df = df.filter(F.col("video_id").isNotNull())
+        if region not in REGIONS:
+            continue
 
-    # Standardize region codes to lower
-    df = df.withColumn("region", F.lower(F.trim(F.col("region"))))
+        path = f"s3://{BRONZE_BUCKET}/{key}"
 
-    # Parse trending_date from Kaggle format (YY.DD.MM) to proper date
+        # 4. Read Historical CSV Data
+
+        if key.lower().endswith(".csv"):
+
+            logger.info(f"Reading CSV: {path}")
+
+            raw = (
+                spark.read
+                .option("header", "true")
+                .option("encoding", "UTF-8")
+                .option("multiLine", "true")
+                .option("quote", '"')
+                .option("escape", '"')
+                .option("mode", "FAILFAST")
+                .csv(path)
+            )
+
+            missing = set(FIELDS) - set(raw.columns)
+
+            if missing:
+                raise ValueError(
+                    f"{key}: Missing columns {missing}"
+                )
+
+            raw = raw.select(
+                *[
+                    F.col(c).cast("string").alias(c)
+                    for c in FIELDS
+                ]
+            )
+
+            raw = (
+                raw
+                .withColumn("region", F.lit(region))
+                .withColumn(
+                    "trending_date_parsed",
+                    F.expr(
+                        "cast(try_to_timestamp("
+                        "trending_date, 'yy.dd.MM') as date)"
+                    )
+                )
+                .withColumn(
+                    "_source_timestamp",
+                    F.lit(None).cast("timestamp")
+                )
+            )
+
+            frames.append(raw)
+
+        elif key.lower().endswith(".json"):
+            json_paths.append(path)
+
+# 5. Read Live YouTube API JSON
+
+if json_paths:
+
+    logger.info(
+        f"Reading {len(json_paths)} JSON files"
+    )
+
+    live_raw = (
+        spark.read
+        .option("multiLine", "true")
+        .option("mode", "FAILFAST")
+        .json(json_paths)
+        .withColumn(
+            "_source_file",
+            F.input_file_name()
+        )
+    )
+
+    live = live_raw.withColumn(
+        "video",
+        F.explode("items")
+    )
+
+    live = (
+        live
+        .withColumn(
+            "region",
+            F.lower(
+                F.regexp_extract(
+                    "_source_file",
+                    r"/region=([^/]+)/",
+                    1
+                )
+            )
+        )
+        .withColumn(
+            "trending_date_parsed",
+            F.to_date(
+                F.regexp_extract(
+                    "_source_file",
+                    r"/date=(\d{4}-\d{2}-\d{2})/",
+                    1
+                )
+            )
+        )
+    )
+
+    # Safely access optional JSON fields
+
+    def optional_field(path, dtype="string"):
+
+        current = live.schema
+
+        for part in path.split("."):
+
+            if not hasattr(current, "fieldNames"):
+                return F.lit(None).cast(dtype)
+
+            if part not in current.fieldNames():
+                return F.lit(None).cast(dtype)
+
+            current = current[part].dataType
+
+        return F.col(path).cast(dtype)
+
+    live = live.select(
+
+        optional_field("video.id")
+        .alias("video_id"),
+
+        F.date_format(
+            "trending_date_parsed",
+            "yy.dd.MM"
+        ).alias("trending_date"),
+
+        optional_field("video.snippet.title")
+        .alias("title"),
+
+        optional_field("video.snippet.channelTitle")
+        .alias("channel_title"),
+
+        optional_field("video.snippet.categoryId")
+        .alias("category_id"),
+
+        optional_field("video.snippet.publishedAt")
+        .alias("publish_time"),
+
+        optional_field("video.snippet.tags")
+        .alias("tags"),
+
+        optional_field("video.statistics.viewCount")
+        .alias("views"),
+
+        optional_field("video.statistics.likeCount")
+        .alias("likes"),
+
+        F.lit(None).cast("string")
+        .alias("dislikes"),
+
+        optional_field("video.statistics.commentCount")
+        .alias("comment_count"),
+
+        optional_field(
+            "video.snippet.thumbnails.default.url"
+        ).alias("thumbnail_link"),
+
+        F.lit(None).cast("string")
+        .alias("comments_disabled"),
+
+        F.lit(None).cast("string")
+        .alias("ratings_disabled"),
+
+        F.lit(None).cast("string")
+        .alias("video_error_or_removed"),
+
+        optional_field("video.snippet.description")
+        .alias("description"),
+
+        F.col("region"),
+
+        F.col("trending_date_parsed"),
+
+        optional_field(
+            "_pipeline_metadata.ingestion_timestamp",
+            "timestamp"
+        ).alias("_source_timestamp")
+    )
+
+    frames.append(live)
+
+# 6. Combine Historical and Live Data
+
+if not frames:
+    raise ValueError("No Bronze data found")
+
+df = frames[0]
+
+for frame in frames[1:]:
+    df = df.unionByName(
+        frame,
+        allowMissingColumns=True
+    )
+
+# 7. Data Cleaning
+
+df = df.withColumn(
+    "video_id",
+    F.trim(F.col("video_id"))
+)
+
+df = df.filter(
+    F.col("video_id").isNotNull()
+    & (F.col("video_id") != "")
+    & F.col("trending_date_parsed").isNotNull()
+    & F.col("region").isin(REGIONS)
+)
+
+# Convert Numeric Columns
+
+df = df.withColumn(
+    "category_id",
+    F.col("category_id").cast("int")
+)
+
+for column in [
+    "views",
+    "likes",
+    "dislikes",
+    "comment_count"
+]:
     df = df.withColumn(
-        "trending_date_parsed",
-        F.when(
-            F.col("trending_date").rlike(r"^\d{2}\.\d{2}\.\d{2}$"),
-            F.to_date(F.col("trending_date"), "yy.dd.MM")
-        ).otherwise(
-            F.to_date(F.col("trending_date"))
-        )
+        column,
+        F.col(column).cast("long")
     )
 
-    # Fill nulls for numeric columns with 0
-    numeric_cols = ["views", "likes", "dislikes", "comment_count"]
-    for col_name in numeric_cols:
-        df = df.withColumn(col_name, F.coalesce(F.col(col_name), F.lit(0)))
+# Convert Boolean Columns
 
-    # Add derived columns
-    df = df.withColumn("like_ratio",
+for column in [
+    "comments_disabled",
+    "ratings_disabled",
+    "video_error_or_removed"
+]:
+    df = df.withColumn(
+        column,
+        F.col(column).cast("boolean")
+    )
+
+# Convert Publish Time
+
+df = df.withColumn(
+    "publish_time",
+    F.expr("try_cast(publish_time as timestamp)")
+)
+
+# 8. Remove Duplicate Records
+
+window = Window.partitionBy(
+    "video_id",
+    "region",
+    "trending_date_parsed"
+).orderBy(
+    F.col("_source_timestamp").desc_nulls_last(),
+    F.col("views").desc_nulls_last(),
+    F.col("likes").desc_nulls_last(),
+    F.col("comment_count").desc_nulls_last()
+)
+
+df = (
+    df
+    .withColumn(
+        "_row_number",
+        F.row_number().over(window)
+    )
+    .filter(F.col("_row_number") == 1)
+    .drop("_row_number", "_source_timestamp")
+)
+# 9. Add Processing Metadata
+
+df = (
+    df
+    .withColumn("_processed_at", F.current_timestamp())
+    .withColumn("_job_name", F.lit(args["JOB_NAME"]))
+    .withColumn("category_id", F.col("category_id").cast("long"))
+    .withColumn("publish_time", F.col("publish_time").cast("string"))
+
+    .withColumn(
+        "like_ratio",
         F.when(
-            (F.col("views") > 0),
-            F.round(F.col("likes") / F.col("views") * 100, 4)
+            F.col("views") > 0,
+            F.round(
+                F.coalesce(F.col("likes"), F.lit(0))
+                / F.col("views") * 100, 4
+            )
         ).otherwise(0.0)
     )
-    df = df.withColumn("engagement_rate",
+
+    .withColumn(
+        "engagement_rate",
         F.when(
-            (F.col("views") > 0),
-            F.round((F.col("likes") + F.col("dislikes") + F.col("comment_count")) / F.col("views") * 100, 4)
+            F.col("views") > 0,
+            F.round(
+                (
+                    F.coalesce(F.col("likes"), F.lit(0))
+                    + F.coalesce(F.col("dislikes"), F.lit(0))
+                    + F.coalesce(F.col("comment_count"), F.lit(0))
+                ) / F.col("views") * 100, 4
+            )
         ).otherwise(0.0)
     )
+)
 
-    # Add processing metadata
-    df = df.withColumn("_processed_at", F.current_timestamp())
-    df = df.withColumn("_job_name", F.lit(args["JOB_NAME"]))
+df = df.cache()
 
+# 10. Data Quality Validation
 
-    # ── Step 4: Deduplication ───────────────────────────────────────────────
-    logger.info("Deduplicating...")
+total_records = df.count()
 
-    # Keep the latest record per video_id + region + trending_date
-    from pyspark.sql.window import Window
+if total_records == 0:
+    raise ValueError("No valid records after cleaning")
 
-    window = Window.partitionBy("video_id", "region", "trending_date_parsed") \
-        .orderBy(F.col("_processed_at").desc())
+region_summary = df.groupBy("region").agg(
+    F.count("*").alias("total_records"),
+    F.min("trending_date_parsed").alias("first_date"),
+    F.max("trending_date_parsed").alias("latest_date")
+)
 
-    df = df.withColumn("_row_num", F.row_number().over(window)) \
-        .filter(F.col("_row_num") == 1) \
-        .drop("_row_num")
+region_summary.orderBy("region").show(
+    20,
+    truncate=False
+)
 
-    clean_count = df.count()
-    logger.info(f"After cleansing & dedup: {clean_count} records (removed {initial_count - clean_count})")
+available_regions = {
+    row["region"]
+    for row in region_summary.collect()
+}
 
+missing_regions = set(REGIONS) - available_regions
 
-    # ── Step 5: Data Quality Checks ─────────────────────────────────────────
-    logger.info("Running data quality checks...")
-
-    null_counts = {}
-    for col_name in ["video_id", "title", "channel_title", "views"]:
-        null_count = df.filter(F.col(col_name).isNull()).count()
-        null_counts[col_name] = null_count
-        if null_count > 0:
-            logger.warn(f"  DQ WARNING: {col_name} has {null_count} null values")
-
-    negative_views = df.filter(F.col("views") < 0).count()
-    if negative_views > 0:
-        logger.warn(f"  DQ WARNING: {negative_views} records with negative views")
-
-    logger.info(f"  DQ check complete. Null counts: {null_counts}")
-
-
-    # ── Step 6: Write to Silver Layer ───────────────────────────────────────
-    logger.info(f"Writing to Silver: {SILVER_PATH}")
-
-    # Convert back to DynamicFrame for Glue-native write
-    dynamic_frame = DynamicFrame.fromDF(df, glueContext, "silver_statistics")
-
-    sink = glueContext.getSink(
-        connection_type="s3",
-        path=SILVER_PATH,
-        enableUpdateCatalog=True,
-        updateBehavior="UPDATE_IN_DATABASE",
-        partitionKeys=["region"],
+if missing_regions:
+    raise ValueError(
+        f"Missing regions: {sorted(missing_regions)}"
     )
-    sink.setCatalogInfo(catalogDatabase=SILVER_DB, catalogTableName=SILVER_TABLE)
-    sink.setFormat("glueparquet", compression="snappy")
-    sink.writeFrame(dynamic_frame)
 
-    logger.info(f"Silver write complete. {clean_count} records written.")
+logger.info(f"Total records: {total_records}")
+logger.info(f"Regions: {sorted(available_regions)}")
+
+# 11. Write Parquet to Silver Validation Folder
+
+logger.info(f"Writing data to: {SILVER_PATH}")
+
+(
+    df.write
+    .mode("overwrite")
+    .partitionBy("region")
+    .parquet(SILVER_PATH)
+)
+
+logger.info("Silver data written successfully")
+logger.info(f"Output location: {SILVER_PATH}")
+
+df.unpersist()
+
+# 12. Commit Glue Job
 
 job.commit()
+
+logger.info("Bronze to Silver job completed")

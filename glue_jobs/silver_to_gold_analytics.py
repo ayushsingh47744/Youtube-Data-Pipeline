@@ -1,229 +1,595 @@
 import sys
+
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
 from awsglue.context import GlueContext
 from awsglue.job import Job
-from awsglue.dynamicframe import DynamicFrame
 
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
-"""
-Glue Job: Silver → Gold (Analytics Aggregations)
-─────────────────────────────────────────────────
-Reads cleansed statistics and reference data from Silver,
-joins them, and produces business-level aggregations in the Gold layer.
 
-Gold layer tables are optimized for analytics queries in Athena/QuickSight.
+# ============================================================
+# 1. JOB SETUP
+# ============================================================
 
-Gold tables produced:
-  1. trending_analytics   — Daily trending summaries per region
-  2. channel_analytics    — Channel performance metrics
-  3. category_analytics   — Category-level trends over time
-
-Job Parameters:
-    --JOB_NAME              — Glue job name
-    --silver_database       — Silver Glue catalog database
-    --gold_bucket           — Gold S3 bucket
-    --gold_database         — Gold Glue catalog database
-"""
-
-# ── Job Setup ────────────────────────────────────────────────────────────────
 args = getResolvedOptions(sys.argv, [
     "JOB_NAME",
     "silver_database",
     "gold_bucket",
-    "gold_database",
+    "gold_database"
 ])
 
-sc = SparkContext()
+sc = SparkContext.getOrCreate()
 glueContext = GlueContext(sc)
 spark = glueContext.spark_session
+
+spark.conf.set("spark.sql.session.timeZone", "UTC")
+spark.conf.set(
+    "spark.sql.sources.partitionOverwriteMode",
+    "static"
+)
+
 job = Job(glueContext)
 job.init(args["JOB_NAME"], args)
+
 logger = glueContext.get_logger()
+
+
+# ============================================================
+# 2. CONFIGURATION
+# ============================================================
 
 SILVER_DB = args["silver_database"]
 GOLD_BUCKET = args["gold_bucket"]
 GOLD_DB = args["gold_database"]
 
+SILVER_TABLE = "validation_statistics_validation"
+REFERENCE_TABLE = "clean_reference_data"
 
-# ── Read Silver Tables ──────────────────────────────────────────────────────
-logger.info("Reading Silver layer tables...")
+GOLD_BASE_PATH = (
+    f"s3://{GOLD_BUCKET}/youtube/"
+)
+
+EXPECTED_REGIONS = {
+    "ca", "de", "fr", "gb", "in",
+    "jp", "kr", "mx", "ru", "us"
+}
+
+logger.info("Starting Silver to Gold transformation")
+logger.info(f"Silver database: {SILVER_DB}")
+logger.info(f"Silver table: {SILVER_TABLE}")
+logger.info(f"Gold database: {GOLD_DB}")
+logger.info(f"Gold validation path: {GOLD_BASE_PATH}")
+
+
+# ============================================================
+# 3. READ CORRECTED SILVER DATA
+# ============================================================
+
+logger.info("Reading corrected Silver statistics...")
 
 stats_dyf = glueContext.create_dynamic_frame.from_catalog(
     database=SILVER_DB,
-    table_name="clean_statistics",
-    transformation_ctx="stats",
+    table_name=SILVER_TABLE,
+    transformation_ctx="validation_stats"
 )
+
 stats_df = stats_dyf.toDF()
-logger.info(f"Statistics records: {stats_df.count()}")
 
-# ── Read Reference Data (optional) + Build category lookup ───────────────────
-logger.info("Attempting to read Silver reference data for category names...")
-
-try:
-    ref_dyf = glueContext.create_dynamic_frame.from_catalog(
-        database=SILVER_DB,
-        table_name="clean_reference_data",
-        transformation_ctx="ref",
+stats_df = (
+    stats_df
+    .withColumn(
+        "region",
+        F.lower(F.trim(F.col("region")))
     )
-    ref_df = ref_dyf.toDF()
+    .withColumn(
+        "category_id",
+        F.col("category_id").cast("long")
+    )
+)
 
-    category_lookup = None
+stats_df = stats_df.cache()
 
-    # Some crawlers flatten nested fields in different ways; handle common cases
-    if "id" in ref_df.columns and "snippet.title" in ref_df.columns:
-        category_lookup = ref_df.select(
-            F.col("id").cast("long").alias("category_id"),
-            F.col("`snippet.title`").alias("category_name"),
-        ).dropDuplicates(["category_id"])
+total_records = stats_df.count()
 
-    elif "id" in ref_df.columns and "snippet_title" in ref_df.columns:
-        category_lookup = ref_df.select(
-            F.col("id").cast("long").alias("category_id"),
-            F.col("snippet_title").alias("category_name"),
-        ).dropDuplicates(["category_id"])
+logger.info(f"Total Silver records: {total_records}")
 
-    else:
-        logger.warn(
-            "Could not find expected category title columns in reference data. "
-            f"Columns found: {ref_df.columns}"
-        )
 
-    if category_lookup is not None:
-        logger.info(f"Category lookup entries: {category_lookup.count()}")
+# ============================================================
+# 4. DATA QUALITY VALIDATION
+# ============================================================
 
-        # Ensure join key types match
-        if "category_id" in stats_df.columns:
-            stats_df = stats_df.withColumn("category_id", F.col("category_id").cast("long"))
+if total_records == 0:
+    raise ValueError("Silver table is empty")
 
-        stats_df = stats_df.join(
-            F.broadcast(category_lookup),
-            on="category_id",
-            how="left",
-        )
+required_columns = {
+    "video_id",
+    "region",
+    "trending_date_parsed",
+    "channel_title",
+    "category_id",
+    "views",
+    "likes",
+    "dislikes",
+    "comment_count",
+    "like_ratio",
+    "engagement_rate"
+}
 
-except Exception as e:
-    logger.warn(f"Could not load reference data: {e}. Proceeding without category names.")
+missing_columns = required_columns - set(stats_df.columns)
 
-# ✅ Always guarantee category_name exists
-if "category_name" not in stats_df.columns:
-    stats_df = stats_df.withColumn("category_name", F.lit("Unknown"))
+if missing_columns:
+    raise ValueError(
+        f"Missing required columns: {missing_columns}"
+    )
+
+actual_regions = {
+    row["region"]
+    for row in stats_df.select("region").distinct().collect()
+}
+
+missing_regions = EXPECTED_REGIONS - actual_regions
+
+if missing_regions:
+    raise ValueError(
+        f"Missing regions: {missing_regions}"
+    )
+
+logger.info(f"Available regions: {actual_regions}")
+
+
+# Check invalid records
+
+invalid_records = stats_df.filter(
+    F.col("video_id").isNull()
+    | (F.trim(F.col("video_id")) == "")
+    | F.col("region").isNull()
+    | F.col("trending_date_parsed").isNull()
+    | F.col("views").isNull()
+    | (F.col("views") < 0)
+).count()
+
+if invalid_records > 0:
+    raise ValueError(
+        f"Invalid Silver records found: {invalid_records}"
+    )
+
+
+# Check duplicate records
+
+duplicate_count = (
+    stats_df
+    .groupBy(
+        "video_id",
+        "region",
+        "trending_date_parsed"
+    )
+    .count()
+    .filter(F.col("count") > 1)
+    .count()
+)
+
+if duplicate_count > 0:
+    raise ValueError(
+        f"Duplicate groups found: {duplicate_count}"
+    )
+
+logger.info("Data quality validation passed")
+logger.info("All 10 expected regions available")
+logger.info("No duplicate groups found")
+
+
+# ============================================================
+# 5. READ CATEGORY REFERENCE DATA
+# ============================================================
+
+logger.info("Reading category reference data...")
+
+ref_dyf = glueContext.create_dynamic_frame.from_catalog(
+    database=SILVER_DB,
+    table_name=REFERENCE_TABLE,
+    transformation_ctx="validation_reference"
+)
+
+ref_df = ref_dyf.toDF()
+
+logger.info(f"Reference columns: {ref_df.columns}")
+
+if "region" not in ref_df.columns:
+    raise ValueError(
+        "Region column missing in reference table"
+    )
+
+if "id" not in ref_df.columns:
+    raise ValueError(
+        "Category ID missing in reference table"
+    )
+
+
+# Identify category title column
+
+if "snippet.title" in ref_df.columns:
+    title_column = F.col("`snippet.title`")
+
+elif "snippet_title" in ref_df.columns:
+    title_column = F.col("snippet_title")
+
+elif "snippet" in ref_df.columns:
+    title_column = F.col("snippet.title")
+
 else:
-    stats_df = stats_df.fillna("Unknown", subset=["category_name"])
+    raise ValueError(
+        f"Category title column not found: {ref_df.columns}"
+    )
 
-# ══════════════════════════════════════════════════════════════════════════════
-# GOLD TABLE 1: Trending Analytics (daily summaries per region)
-# ══════════════════════════════════════════════════════════════════════════════
-logger.info("Building Gold: trending_analytics...")
 
-trending = stats_df.groupBy("region", "trending_date_parsed").agg(
-    F.count("video_id").alias("total_videos"),
-    F.sum("views").alias("total_views"),
-    F.sum("likes").alias("total_likes"),
-    F.sum("dislikes").alias("total_dislikes"),
-    F.sum("comment_count").alias("total_comments"),
-    F.avg("views").alias("avg_views_per_video"),
-    F.avg("like_ratio").alias("avg_like_ratio"),
-    F.avg("engagement_rate").alias("avg_engagement_rate"),
-    F.max("views").alias("max_views"),
-    F.countDistinct("channel_title").alias("unique_channels"),
-    F.countDistinct("category_id").alias("unique_categories"),
+# Create region-wise category lookup
+
+category_lookup = (
+    ref_df
+    .select(
+        F.lower(
+            F.trim(F.col("region"))
+        ).alias("region"),
+
+        F.col("id")
+        .cast("long")
+        .alias("category_id"),
+
+        F.trim(title_column)
+        .alias("category_name")
+    )
+    .filter(
+        F.col("category_id").isNotNull()
+        & F.col("region").isNotNull()
+        & F.col("category_name").isNotNull()
+        & (F.col("category_name") != "")
+    )
+    .groupBy("region", "category_id")
+    .agg(
+        F.min("category_name").alias("category_name")
+    )
 )
 
-trending = trending.withColumn("_aggregated_at", F.current_timestamp())
-
-trending_path = f"s3://{GOLD_BUCKET}/youtube/trending_analytics/"
-trending_dyf = DynamicFrame.fromDF(trending, glueContext, "trending")
-
-sink1 = glueContext.getSink(
-    connection_type="s3",
-    path=trending_path,
-    enableUpdateCatalog=True,
-    updateBehavior="UPDATE_IN_DATABASE",
-    partitionKeys=["region"],
-)
-sink1.setCatalogInfo(catalogDatabase=GOLD_DB, catalogTableName="trending_analytics")
-sink1.setFormat("glueparquet", compression="snappy")
-sink1.writeFrame(trending_dyf)
-logger.info(f"  Written {trending.count()} rows → {trending_path}")
-
-# ══════════════════════════════════════════════════════════════════════════════
-# GOLD TABLE 2: Channel Analytics
-# ══════════════════════════════════════════════════════════════════════════════
-logger.info("Building Gold: channel_analytics...")
-
-channel = stats_df.groupBy("channel_title", "region").agg(
-    F.countDistinct("video_id").alias("total_videos"),
-    F.sum("views").alias("total_views"),
-    F.sum("likes").alias("total_likes"),
-    F.sum("comment_count").alias("total_comments"),
-    F.avg("views").alias("avg_views_per_video"),
-    F.avg("engagement_rate").alias("avg_engagement_rate"),
-    F.max("views").alias("peak_views"),
-    F.count("trending_date_parsed").alias("times_trending"),
-    F.min("trending_date_parsed").alias("first_trending"),
-    F.max("trending_date_parsed").alias("last_trending"),
-    F.collect_set("category_name").alias("categories"),
+logger.info(
+    f"Category lookup records: {category_lookup.count()}"
 )
 
-# Rank channels by total views within each region
-window_rank = Window.partitionBy("region").orderBy(F.col("total_views").desc())
-channel = channel.withColumn("rank_in_region", F.row_number().over(window_rank))
-channel = channel.withColumn("_aggregated_at", F.current_timestamp())
 
-channel_path = f"s3://{GOLD_BUCKET}/youtube/channel_analytics/"
-channel_dyf = DynamicFrame.fromDF(channel, glueContext, "channel")
+# ============================================================
+# 6. JOIN STATISTICS WITH CATEGORY DATA
+# ============================================================
 
-sink2 = glueContext.getSink(
-    connection_type="s3",
-    path=channel_path,
-    enableUpdateCatalog=True,
-    updateBehavior="UPDATE_IN_DATABASE",
-    partitionKeys=["region"],
-)
-sink2.setCatalogInfo(catalogDatabase=GOLD_DB, catalogTableName="channel_analytics")
-sink2.setFormat("glueparquet", compression="snappy")
-sink2.writeFrame(channel_dyf)
-logger.info(f"  Written {channel.count()} rows → {channel_path}")
+logger.info("Joining statistics and category data...")
 
-# ══════════════════════════════════════════════════════════════════════════════
-# GOLD TABLE 3: Category Analytics (trend over time)
-# ══════════════════════════════════════════════════════════════════════════════
-logger.info("Building Gold: category_analytics...")
-
-category = stats_df.groupBy("category_name", "category_id", "region", "trending_date_parsed").agg(
-    F.count("video_id").alias("video_count"),
-    F.sum("views").alias("total_views"),
-    F.sum("likes").alias("total_likes"),
-    F.sum("comment_count").alias("total_comments"),
-    F.avg("engagement_rate").alias("avg_engagement_rate"),
-    F.countDistinct("channel_title").alias("unique_channels"),
+enriched_df = (
+    stats_df
+    .join(
+        F.broadcast(category_lookup),
+        on=["region", "category_id"],
+        how="left"
+    )
+    .fillna(
+        {"category_name": "Unknown"}
+    )
+    .cache()
 )
 
-# Category share of views per region per day
-window_total = Window.partitionBy("region", "trending_date_parsed")
+joined_records = enriched_df.count()
+
+if joined_records != total_records:
+    raise ValueError(
+        "Record count changed after category join"
+    )
+
+unknown_count = enriched_df.filter(
+    F.col("category_name") == "Unknown"
+).count()
+
+logger.info(f"Records after join: {joined_records}")
+logger.info(f"Unknown category records: {unknown_count}")
+
+stats_df.unpersist()
+
+
+# ============================================================
+# 7. GOLD TABLE 1 - TRENDING ANALYTICS
+# ============================================================
+
+logger.info("Building trending analytics...")
+
+trending = (
+    enriched_df
+    .groupBy(
+        "region",
+        "trending_date_parsed"
+    )
+    .agg(
+        F.count("video_id")
+        .alias("total_videos"),
+
+        F.sum("views")
+        .alias("total_views"),
+
+        F.sum("likes")
+        .alias("total_likes"),
+
+        F.sum("dislikes")
+        .alias("total_dislikes"),
+
+        F.sum("comment_count")
+        .alias("total_comments"),
+
+        F.round(F.avg("views"), 4)
+        .alias("avg_views_per_video"),
+
+        F.round(F.avg("like_ratio"), 4)
+        .alias("avg_like_ratio"),
+
+        F.round(F.avg("engagement_rate"), 4)
+        .alias("avg_engagement_rate"),
+
+        F.max("views")
+        .alias("max_views"),
+
+        F.countDistinct("channel_title")
+        .alias("unique_channels"),
+
+        F.countDistinct("category_id")
+        .alias("unique_categories")
+    )
+    .withColumn(
+        "_aggregated_at",
+        F.current_timestamp()
+    )
+)
+
+
+# ============================================================
+# 8. GOLD TABLE 2 - CHANNEL ANALYTICS
+# ============================================================
+
+logger.info("Building channel analytics...")
+
+channel = (
+    enriched_df
+    .groupBy(
+        "channel_title",
+        "region"
+    )
+    .agg(
+        F.countDistinct("video_id")
+        .alias("total_videos"),
+
+        F.sum("views")
+        .alias("total_views"),
+
+        F.sum("likes")
+        .alias("total_likes"),
+
+        F.sum("comment_count")
+        .alias("total_comments"),
+
+        F.round(F.avg("views"), 4)
+        .alias("avg_views_per_video"),
+
+        F.round(F.avg("engagement_rate"), 4)
+        .alias("avg_engagement_rate"),
+
+        F.max("views")
+        .alias("peak_views"),
+
+        F.count("trending_date_parsed")
+        .alias("times_trending"),
+
+        F.min("trending_date_parsed")
+        .alias("first_trending"),
+
+        F.max("trending_date_parsed")
+        .alias("last_trending"),
+
+        F.sort_array(
+            F.collect_set("category_name")
+        ).alias("categories")
+    )
+)
+
+
+# Rank channels within each region
+
+window_rank = (
+    Window
+    .partitionBy("region")
+    .orderBy(
+        F.col("total_views").desc(),
+        F.col("channel_title").asc()
+    )
+)
+
+channel = (
+    channel
+    .withColumn(
+        "rank_in_region",
+        F.row_number().over(window_rank)
+    )
+    .withColumn(
+        "_aggregated_at",
+        F.current_timestamp()
+    )
+)
+
+
+# ============================================================
+# 9. GOLD TABLE 3 - CATEGORY ANALYTICS
+# ============================================================
+
+logger.info("Building category analytics...")
+
+category = (
+    enriched_df
+    .groupBy(
+        "category_name",
+        "category_id",
+        "region",
+        "trending_date_parsed"
+    )
+    .agg(
+        F.count("video_id")
+        .alias("video_count"),
+
+        F.sum("views")
+        .alias("total_views"),
+
+        F.sum("likes")
+        .alias("total_likes"),
+
+        F.sum("comment_count")
+        .alias("total_comments"),
+
+        F.round(F.avg("engagement_rate"), 4)
+        .alias("avg_engagement_rate"),
+
+        F.countDistinct("channel_title")
+        .alias("unique_channels")
+    )
+)
+
+
+# Calculate category view share
+
+window_total = Window.partitionBy(
+    "region",
+    "trending_date_parsed"
+)
+
 category = category.withColumn(
-    "view_share_pct",
-    F.round(F.col("total_views") / F.sum("total_views").over(window_total) * 100, 2)
+    "_daily_total_views",
+    F.sum("total_views").over(window_total)
 )
-category = category.withColumn("_aggregated_at", F.current_timestamp())
 
-category_path = f"s3://{GOLD_BUCKET}/youtube/category_analytics/"
-category_dyf = DynamicFrame.fromDF(category, glueContext, "category")
-
-sink3 = glueContext.getSink(
-    connection_type="s3",
-    path=category_path,
-    enableUpdateCatalog=True,
-    updateBehavior="UPDATE_IN_DATABASE",
-    partitionKeys=["region"],
+category = (
+    category
+    .withColumn(
+        "view_share_pct",
+        F.when(
+            F.col("_daily_total_views") > 0,
+            F.round(
+                F.col("total_views")
+                / F.col("_daily_total_views") * 100,
+                2
+            )
+        ).otherwise(0.0)
+    )
+    .drop("_daily_total_views")
+    .withColumn(
+        "_aggregated_at",
+        F.current_timestamp()
+    )
 )
-sink3.setCatalogInfo(catalogDatabase=GOLD_DB, catalogTableName="category_analytics")
-sink3.setFormat("glueparquet", compression="snappy")
-sink3.writeFrame(category_dyf)
-logger.info(f"  Written {category.count()} rows → {category_path}")
 
-logger.info("Gold layer build complete.")
+
+# ============================================================
+# 10. GOLD DATA VALIDATION
+# ============================================================
+
+trending = trending.cache()
+channel = channel.cache()
+category = category.cache()
+
+def validate_gold(df, table_name):
+
+    record_count = df.count()
+
+    if record_count == 0:
+        raise ValueError(
+            f"{table_name} is empty"
+        )
+
+    regions = {
+        row["region"]
+        for row in df.select("region").distinct().collect()
+    }
+
+    missing = EXPECTED_REGIONS - regions
+
+    if missing:
+        raise ValueError(
+            f"{table_name} missing regions: {missing}"
+        )
+
+    logger.info(
+        f"{table_name}: {record_count} records, "
+        f"{len(regions)} regions"
+    )
+
+
+validate_gold(trending, "trending_analytics")
+validate_gold(channel, "channel_analytics")
+validate_gold(category, "category_analytics")
+
+
+# Verify daily aggregation count
+
+aggregated_count = trending.agg(
+    F.sum("total_videos").alias("total")
+).first()["total"]
+
+if aggregated_count != total_records:
+    raise ValueError(
+        "Silver and Gold video counts do not match"
+    )
+
+logger.info("Gold validation passed")
+
+
+# ============================================================
+# 11. WRITE GOLD DATA - OVERWRITE MODE
+# ============================================================
+
+def write_gold(df, table_name):
+
+    output_path = f"{GOLD_BASE_PATH}{table_name}/"
+
+    logger.info(f"Writing {table_name} to {output_path}")
+
+    (
+        df
+        .repartition(10, "region")
+        .write
+        .mode("overwrite")
+        .partitionBy("region")
+        .option("compression", "snappy")
+        .parquet(output_path)
+    )
+
+    logger.info(
+        f"Successfully written {table_name}"
+    )
+
+
+write_gold(trending, "trending_analytics")
+
+write_gold(channel, "channel_analytics")
+
+write_gold(category, "category_analytics")
+
+
+# ============================================================
+# 12. CLEANUP AND JOB COMPLETION
+# ============================================================
+
+trending.unpersist()
+channel.unpersist()
+category.unpersist()
+enriched_df.unpersist()
+
+logger.info("===================================")
+logger.info("Gold layer build completed")
+logger.info(f"Silver records: {total_records}")
+logger.info(f"Duplicate groups: {duplicate_count}")
+logger.info(f"Regions processed: {len(actual_regions)}")
+logger.info(f"Unknown categories: {unknown_count}")
+logger.info("===================================")
+
 job.commit()
