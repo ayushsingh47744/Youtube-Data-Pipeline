@@ -20,6 +20,27 @@
 			]
 		},
 		{
+			"Sid": "AthenaResultBucketAccess",
+			"Effect": "Allow",
+			"Action": [
+				"s3:GetBucketLocation",
+				"s3:ListBucket",
+				"s3:ListBucketMultipartUploads"
+			],
+			"Resource": "arn:aws:s3:::yt-data-pipeline47744-glue-athena-query-result"
+		},
+		{
+			"Sid": "AthenaResultObjectAccess",
+			"Effect": "Allow",
+			"Action": [
+				"s3:GetObject",
+				"s3:PutObject",
+				"s3:AbortMultipartUpload",
+				"s3:ListMultipartUploadParts"
+			],
+			"Resource": "arn:aws:s3:::yt-data-pipeline47744-glue-athena-query-result/*"
+		},
+		{
 			"Sid": "GlueAccess",
 			"Effect": "Allow",
 			"Action": [
