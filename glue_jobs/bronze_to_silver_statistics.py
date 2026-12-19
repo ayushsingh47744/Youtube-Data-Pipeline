@@ -44,7 +44,7 @@ BRONZE_PREFIX = "youtube/raw_statistics/"
 
 SILVER_PATH = (
     f"s3://{args['silver_bucket']}/"
-    "youtube/statistics_validation/"
+    "youtube/statistics/"
 )
 
 REGIONS = [
