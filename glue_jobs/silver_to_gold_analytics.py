@@ -44,7 +44,7 @@ SILVER_DB = args["silver_database"]
 GOLD_BUCKET = args["gold_bucket"]
 GOLD_DB = args["gold_database"]
 
-SILVER_TABLE = "validation_statistics_validation"
+SILVER_TABLE = "clean_statistics"
 REFERENCE_TABLE = "clean_reference_data"
 
 GOLD_BASE_PATH = (
