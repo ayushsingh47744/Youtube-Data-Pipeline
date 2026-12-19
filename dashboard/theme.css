@@ -30,3 +30,6 @@
 .welcome{text-align:center;padding:42px 10px;background:radial-gradient(ellipse at 50% 0%,#253456,#131c2c 78%)}
 .star{font-size:34px;color:#9bb4ff;margin-bottom:9px}
 @media(max-width:740px){.block-container{padding:4rem 1rem}.panel{padding:14px}.rank{grid-template-columns:18px 1.8fr 1fr 54px}.tile{min-height:0}.head{font-size:25px}.stage{font-size:12px;gap:6px}}
+.banner .tag {
+    display: none !important;
+}
